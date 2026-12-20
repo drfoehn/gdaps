@@ -49,6 +49,7 @@ __all__ = [
     "LIBRARY_SUBDIR",
     "SUPPORTED_FRONTEND_API",
     "active_engine",
+    "asset_url",
     "autodiscover",
     "build_dir",
     "bundle_dir",
@@ -243,12 +244,63 @@ def _asset_path(name: str, relative: str) -> str:
     return f"{joined}/" if relative.endswith("/") else joined
 
 
+def _served_file(path: str):
+    """Return the local file behind a static path, or None if there is none.
+
+    The *collected* file in production, not the build output: stamped with the
+    latter, a page rendered between a code update and ``collectstatic`` would
+    pin the old content to the new URL.
+    """
+    from pathlib import Path
+
+    from django.apps import apps
+    from django.conf import settings
+
+    if not apps.is_installed("django.contrib.staticfiles"):
+        return None
+
+    from django.contrib.staticfiles import finders
+    from django.contrib.staticfiles.storage import staticfiles_storage
+    from django.core.exceptions import ImproperlyConfigured
+
+    if settings.DEBUG:
+        # runserver serves the finders' files, whatever was collected before.
+        found = finders.find(path)
+        return Path(found) if found else None
+    try:
+        return Path(staticfiles_storage.path(path))
+    except (NotImplementedError, ImproperlyConfigured):
+        # A remote storage has no local file, nor does an unset STATIC_ROOT.
+        return None
+
+
+def asset_url(path: str) -> str:
+    """Return the static URL of a shared asset, naming the build it means.
+
+    A hashing static files storage already does that in the filename. With any
+    other storage the URL gets the same ``?v=`` stamp as a plugin bundle (see
+    :func:`bundle_stamp`): otherwise an update changes the bundles' URLs but not
+    the libraries', and a browser pairs a new bundle with a cached old library.
+
+    Stays unstamped if the served file is not on this machine.
+    """
+    import posixpath
+
+    from django.templatetags.static import static
+
+    url = static(path)
+    if "?" in url or posixpath.basename(url) != posixpath.basename(path):
+        return url
+    served = _served_file(path)
+    stamp = bundle_stamp(served) if served else ""
+    return f"{url}?v={stamp}" if stamp else url
+
+
 def _static_url(path: str) -> str:
     """Return the URL a built asset is served from."""
     from urllib.parse import urljoin
 
     from django.conf import settings
-    from django.templatetags.static import static
 
     if path.endswith("/"):
         # A prefix mapping points at a directory, and a hashing static files
@@ -256,7 +308,7 @@ def _static_url(path: str) -> str:
         # an entry are therefore served unhashed; declare explicit file
         # specifiers for the ones that need cache busting.
         return urljoin(settings.STATIC_URL or "/", path)
-    return static(path)
+    return asset_url(path)
 
 
 def _merged_imports() -> tuple[dict[str, str], list[str]]:

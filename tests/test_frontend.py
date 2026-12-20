@@ -18,7 +18,14 @@ from gdaps.api.interfaces import (
     ISlot,
     ISlotFamily,
 )
-from gdaps.frontend import active_engine, importmap, preloads, shared_libraries
+from gdaps.frontend import (
+    active_engine,
+    asset_url,
+    bundle_stamp,
+    importmap,
+    preloads,
+    shared_libraries,
+)
 from gdaps.frontend.registry import (
     _reported_duplicates,
     _reported_library_mismatches,
@@ -1759,3 +1766,65 @@ def test_standalone_link_refuses_a_declared_svelte(tmp_path, capsys):
     )
     assert main([str(tmp_path)]) == 1
     assert "declares 'svelte'" in capsys.readouterr().err
+
+
+# --- build stamps on shared assets ---------------------------------------------
+
+LIBRARY_ENTRY = "gdaps/frontend/lib/test-ui/index.js"
+
+
+@pytest.fixture
+def collected(settings, tmp_path):
+    """The test library's entry, as ``collectstatic`` leaves it."""
+    settings.STATIC_ROOT = str(tmp_path)
+    file = tmp_path / LIBRARY_ENTRY
+    file.parent.mkdir(parents=True)
+    file.write_text("old")
+    return file
+
+
+def test_a_rebuilt_library_gets_another_url(collected):
+    before = importmap()["imports"]["@test/ui"]
+    assert before == f"/static/{LIBRARY_ENTRY}?v={bundle_stamp(collected)}"
+
+    collected.write_text("rebuilt")
+
+    assert importmap()["imports"]["@test/ui"] != before
+
+
+def test_map_preload_and_integrity_agree_on_the_stamp(collected, hashed_library):
+    url = importmap()["imports"]["@test/ui"]
+    assert "?v=" in url
+    # A differing URL would load the module twice, or drop its hash.
+    assert url in preloads()
+    assert importmap()["integrity"] == {url: hashed_library}
+
+
+def test_debug_stamps_the_source_not_a_leftover_collected_file(collected, settings):
+    settings.DEBUG = True
+    source = settings.BASE_DIR / "static" / LIBRARY_ENTRY
+    expected = f"/static/{LIBRARY_ENTRY}"
+    if source.exists():
+        expected += f"?v={bundle_stamp(source)}"
+    assert asset_url(LIBRARY_ENTRY) == expected
+
+
+def test_a_hashed_filename_gets_no_stamp(collected, settings):
+    settings.STORAGES = {
+        **settings.STORAGES,
+        "staticfiles": {"BACKEND": "tests.test_frontend.HashingStorage"},
+    }
+    assert asset_url(LIBRARY_ENTRY).endswith("/index.abc123.js")
+
+
+def test_a_storage_without_local_files_gets_no_stamp(monkeypatch):
+    def path(self, name):
+        raise NotImplementedError
+
+    monkeypatch.setattr(StaticFilesStorage, "path", path)
+    assert asset_url(LIBRARY_ENTRY) == f"/static/{LIBRARY_ENTRY}"
+
+
+def test_the_shell_is_stamped(settings):
+    settings.DEBUG = True
+    assert "/shell.js?v=" in active_engine().shell_url()

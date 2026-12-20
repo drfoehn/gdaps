@@ -336,6 +336,17 @@ knowing:
   user's browser rather than to a shared cache. Switching a plugin off still stops the next fetch; it does not reach
   into the copy a user already has — and the plugin leaves the registry at once, so the shell stops importing it.
 
+#### Caching the shared runtime and libraries
+
+The runtime, the shell and the shared libraries (scripts and stylesheets) do go through the static pipeline. With a
+hashing static files storage their filename names the build. With any other storage GDAPS appends the same
+`?v=<mtime>-<size>` stamp a bundle gets, taken from the file being served. Without it, an update would change the
+bundles' URLs but not the library's, and a browser could pair a new bundle with a cached old library: a missing export
+then leaves the slot blank.
+
+Not stamped: prefix mappings (`@acme/ui/`), the chunks a module imports by relative path, and files on a remote
+storage, which GDAPS cannot stat.
+
 ### Shipping a plugin that has a frontend
 
 The frontend lives in the plugin's own repository, next to its Python code — one repository per plugin, as before:

@@ -5,6 +5,12 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+### Fixed
+- The URLs of the shared runtime, the shell and the shared libraries carry the same `?v=` build stamp as the plugin
+  bundles, unless the static files storage hashes filenames. Before, a browser could pair a new bundle with a cached
+  old library after an update, which left slots blank. `gdaps.frontend.asset_url()` builds these URLs.
+
 ## [0.28.0] - 2026-12-09
 ### Added
 - `python -m gdaps.frontend.svelte <frontend-dir>` links the pinned Svelte toolchain into a frontend without a host

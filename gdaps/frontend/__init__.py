@@ -50,6 +50,7 @@ __all__ = [
     "SUPPORTED_FRONTEND_API",
     "active_engine",
     "asset_url",
+    "assets_version",
     "autodiscover",
     "build_dir",
     "bundle_dir",
@@ -128,24 +129,45 @@ def bundle_dir(app):
     return Path(app.path) / "frontend" / "dist"
 
 
-def bundle_stamp(path) -> str:
-    """Return the version stamp of a built bundle file, or ``""`` if it is not there.
+#: (path, mtime_ns, size) -> content digest, so a file is read once per change.
+_stamps: dict[tuple[str, int, int], str] = {}
 
-    Modification time and size — what a rebuild changes. The registry puts this
-    into the bundle URL (``?v=…``) and the bundle view derives its ``ETag`` from
-    the same call, so the two cannot drift apart: a stamped URL may be cached
-    for good *because* the next build hands out a different URL. Without that,
-    the browser revalidates every plugin bundle on every reload — a round trip
-    each, and the bundles of one screen fill the connection pool.
+
+def bundle_stamp(path) -> str:
+    """Return the version stamp of a built file, or ``""`` if it is not there.
+
+    A digest of the content: the same bytes give the same stamp on every
+    machine, whatever ``collectstatic`` or a container build did to the
+    modification time — so replicas hand out the same URL, and an unchanged
+    file keeps its URL across a deploy. The digest is cached per modification
+    time and size, so a page render costs a ``stat()``, not a read.
+
+    The registry puts this into the bundle URL (``?v=…``) and the bundle view
+    derives its ``ETag`` from the same call, so the two cannot drift apart: a
+    stamped URL may be cached for good *because* the next build hands out a
+    different URL. Without that, the browser revalidates every plugin bundle on
+    every reload — a round trip each, and the bundles of one screen fill the
+    connection pool. :func:`asset_url` stamps the shared runtime and libraries
+    the same way.
 
     An unbuilt plugin has no file and gets no stamp; its URL stays unstamped and
     the view answers the 404 it would answer anyway.
     """
+    import hashlib
+
     try:
         stat = path.stat()
     except OSError:
         return ""
-    return f"{stat.st_mtime_ns:x}-{stat.st_size:x}"
+    key = (str(path), stat.st_mtime_ns, stat.st_size)
+    stamp = _stamps.get(key)
+    if stamp is None:
+        try:
+            digest = hashlib.sha256(path.read_bytes()).hexdigest()
+        except OSError:
+            return ""
+        stamp = _stamps[key] = digest[:16]
+    return stamp
 
 
 def active_engine():
@@ -261,16 +283,17 @@ def _served_file(path: str):
 
     from django.contrib.staticfiles import finders
     from django.contrib.staticfiles.storage import staticfiles_storage
-    from django.core.exceptions import ImproperlyConfigured
+    from django.core.exceptions import ImproperlyConfigured, SuspiciousFileOperation
 
-    if settings.DEBUG:
-        # runserver serves the finders' files, whatever was collected before.
-        found = finders.find(path)
-        return Path(found) if found else None
     try:
+        if settings.DEBUG:
+            # runserver serves the finders' files, whatever was collected before.
+            found = finders.find(path)
+            return Path(found) if found else None
         return Path(staticfiles_storage.path(path))
-    except (NotImplementedError, ImproperlyConfigured):
-        # A remote storage has no local file, nor does an unset STATIC_ROOT.
+    except (NotImplementedError, ImproperlyConfigured, SuspiciousFileOperation):
+        # A remote storage has no local file, nor does an unset STATIC_ROOT; a
+        # manifest path leaving the static root names none GDAPS may stat.
         return None
 
 
@@ -285,11 +308,15 @@ def asset_url(path: str) -> str:
     Stays unstamped if the served file is not on this machine.
     """
     import posixpath
+    from urllib.parse import unquote
 
     from django.templatetags.static import static
 
     url = static(path)
-    if "?" in url or posixpath.basename(url) != posixpath.basename(path):
+    # static() percent-encodes, so "x y.js" comes back as "x%20y.js": compare
+    # the decoded name, or every such file would pass for a hashed one.
+    renamed = unquote(posixpath.basename(url)) != posixpath.basename(path)
+    if "?" in url or renamed:
         return url
     served = _served_file(path)
     stamp = bundle_stamp(served) if served else ""
@@ -413,7 +440,7 @@ def _is_package_entry(specifier: str) -> bool:
     return bool(name) and "/" not in name
 
 
-def preloads() -> list[str]:
+def preloads(map_: dict | None = None) -> list[str]:
     """Return the module URLs worth fetching before any script runs.
 
     The engine's runtime and each shared library's entry point — what every page
@@ -437,19 +464,31 @@ def preloads() -> list[str]:
     Plugin bundles are deliberately absent for the same reason. Which of them a
     document needs depends on the slots it renders, and the head does not know
     them — the shell fetches those once the registry says which.
+
+    Args:
+        map_: An :func:`importmap` already computed for this page. Pass it, and
+            the preloads come from the very same URLs as the map — computed
+            anew, a file changed in between would give them another stamp.
     """
-    imports, _ = _merged_imports()
+    imports = map_["imports"] if map_ is not None else _merged_imports()[0]
     return [url for specifier, url in imports.items() if _is_package_entry(specifier)]
 
 
-def preload_links() -> list[dict[str, str]]:
+def preload_links(map_: dict | None = None) -> list[dict[str, str]]:
     """Return :func:`preloads` as ``{"href", "integrity"}`` pairs for the head.
 
     ``integrity`` is the hash a library's manifest records for that entry, or
-    ``""`` — the ``<link rel="modulepreload">`` then carries none.
+    ``""`` — the ``<link rel="modulepreload">`` then carries none. ``map_`` as
+    for :func:`preloads`.
     """
-    _, integrity, _ = _merged_map()
-    return [{"href": url, "integrity": integrity.get(url, "")} for url in preloads()]
+    if map_ is None:
+        imports, integrity, _ = _merged_map()
+        map_ = {"imports": imports}
+    else:
+        integrity = map_.get("integrity", {})
+    return [
+        {"href": url, "integrity": integrity.get(url, "")} for url in preloads(map_)
+    ]
 
 
 def stylesheets() -> list[str]:
@@ -465,3 +504,27 @@ def stylesheets() -> list[str]:
         for relative in library.manifest().get("styles", []):
             urls.append(_static_url(_asset_path(library.name, relative)))
     return urls
+
+
+def assets_version(map_: dict, styles: list[str], shell_url: str) -> str:
+    """Return a hash over the URLs a page loads once and keeps until it reloads.
+
+    The import map, the library stylesheets and the shell: a browser cannot
+    swap any of them in a running page. ``{% frontend_head %}`` hands the
+    value of the page to the shell, the registry document carries the current
+    one. When they differ, the page runs an older build than the server
+    ships, and the shell fires ``gdaps:update-available`` — bundles imported
+    from now on would resolve their libraries through the old map.
+
+    Stable across replicas, because the stamps in the URLs are content
+    digests (see :func:`bundle_stamp`).
+    """
+    import hashlib
+    import json
+
+    payload = json.dumps(
+        {"importmap": map_, "styles": styles, "shell": shell_url},
+        sort_keys=True,
+        separators=(",", ":"),
+    )
+    return hashlib.sha256(payload.encode("utf-8")).hexdigest()[:16]
